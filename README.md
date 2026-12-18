@@ -20,9 +20,9 @@ Kevyt Windows-työpöytäsovellus (CustomTkinter) salasanavuotojen, TLS/HTTPS-va
 
 > Huom: `--onedir`-paketissa `.exe` tarvitsee rinnalleen `_internal`-kansion. Jos jaat tai siirrät pelkän `.exe`-tiedoston muualle, varmista että se on käännetty/testattu sellaisenaan tai pidä `_internal` mukana.
 
-## Eheyden tarkistus (SHA-256)
+### Eheyden tarkistus (SHA-256)
 
-Laske ladatun `.exe`-tiedoston tiiviste PowerShellissä ja vertaa sitä julkaisun `SHA256SUMS.txt`-tiedostoon:
+Laske ladatun `.zip`-paketin tiiviste PowerShellissä ja vertaa sitä julkaisun `SHA256SUMS.txt`-tiedostoon:
 
 ```powershell
-Get-FileHash .\Hakola_NetCheck_v0.3.5.exe -Algorithm SHA256
+Get-FileHash .\Hakola_NetCheck_v0.3.5-win64.zip -Algorithm SHA256
