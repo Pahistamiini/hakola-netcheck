@@ -14,7 +14,7 @@ Kevyt Windows-työpöytäsovellus (CustomTkinter) salasanavuotojen, TLS/HTTPS-va
 
 ## Käyttö (valmis Windows-paketti)
 
-1. Lataa julkaisun `Hakola_NetCheck_v0.3.5.exe` (ja halutessasi `SHA256SUMS.txt`) **Releases**-osiosta.
+1. Lataa julkaisun `Hakola_NetCheck_v0.3.5-win64.zip` (ja halutessasi `SHA256SUMS.txt`) **Releases**-osiosta.
 2. Jos lataat koko `--onedir`-paketin `.zip`-tiedostona, pura koko kansio (sisältää `.exe`-tiedoston ja `_internal`-riippuvuuskansion).
 3. Käynnistä sovellus (`Hakola_NetCheck_v0.3.5.exe`).
 
