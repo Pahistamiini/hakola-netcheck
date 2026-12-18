@@ -3,4 +3,5 @@ dist/
 build/
 __pycache__/
 *.spec
-'@ | Set-Content -Path .\.gitignore -Encoding utf8
+'@ | Set-Content -Path .\.gitignore -Encoding utf8*.zip
+SHA256SUMS.txt
