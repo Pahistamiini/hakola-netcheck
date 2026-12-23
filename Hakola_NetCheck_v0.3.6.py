@@ -1,3 +1,4 @@
+﻿from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -17,9 +18,14 @@ import customtkinter as ctk
 import requests
 
 APP_NAME = "Hakola NetCheck"
-APP_VERSION = "v0.3.5"
+APP_VERSION = "v0.3.6"
 USER_AGENT = f"HakolaNetCheck/{APP_VERSION}"
 HIBP_WEB_URL = "https://haveibeenpwned.com/"
+
+COMMON_PORTS = [
+    21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445,
+    587, 993, 995, 1433, 3306, 3389, 5432, 6379, 8080, 8443,
+]
 
 
 def resource_path(relative_path: str) -> str:
@@ -125,6 +131,88 @@ def normalize_hostname(raw: str) -> str:
     return (parsed.hostname or "").strip().lower()
 
 
+def parse_ports(raw: str) -> list[int]:
+    ports: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start_s, end_s = token.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if not (1 <= start <= end <= 65535) or (end - start) > 1024:
+                raise ValueError(f"Virheellinen tai liian laaja porttivÃ¤li: {token}")
+            ports.update(range(start, end + 1))
+        else:
+            p = int(token)
+            if not (1 <= p <= 65535):
+                raise ValueError(f"Portti rajojen ulkopuolella: {p}")
+            ports.add(p)
+    if not ports:
+        raise ValueError("SyÃ¶tÃ¤ vÃ¤hintÃ¤Ã¤n yksi portti.")
+    return sorted(ports)
+
+
+def _probe_tcp_port(ip_addr: str, port: int, timeout: float) -> dict:
+    status = "CLOSED / FILTERED"
+    try:
+        with socket.create_connection((ip_addr, port), timeout=timeout):
+            status = "OPEN"
+    except ConnectionRefusedError:
+        status = "CLOSED"
+    except TimeoutError:
+        status = "FILTERED / STEALTH?"
+    except OSError as exc:
+        status = f"FILTERED ({exc.errno or 'os'})"
+    return {"port": port, "status": status}
+
+
+def scan_ports_tcp(raw_target: str, ports: list[int], timeout: float = 1.0) -> tuple[str, str, dict]:
+    target = normalize_hostname(raw_target) or raw_target.strip()
+    if not target:
+        raise ValueError("SyÃ¶tÃ¤ kelvollinen IP, localhost tai domain.")
+
+    try:
+        ip_addr = socket.gethostbyname(target)
+    except socket.gaierror as exc:
+        raise RuntimeError(f"DNS-haku epÃ¤onnistui kohteelle '{target}': {exc}") from exc
+
+    max_workers = min(40, max(4, len(ports)))
+    results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_probe_tcp_port, ip_addr, p, timeout) for p in ports]
+        for fut in as_completed(futures):
+            results.append(fut.result())
+
+    results.sort(key=lambda r: r["port"])
+    open_ports = [r["port"] for r in results if r["status"] == "OPEN"]
+    closed_ports = [r["port"] for r in results if r["status"] == "CLOSED"]
+    filtered_ports = [r["port"] for r in results if r["status"].startswith("FILTERED")]
+
+    summary = f"{len(open_ports)} auki / {len(ports)}"
+    lines = [
+        f"Kohde: {target} ({ip_addr})",
+        f"Yhteenveto: {len(open_ports)} OPEN Â· {len(closed_ports)} CLOSED Â· {len(filtered_ports)} FILTERED/STEALTH?",
+        f"Aikakatkaisu: {timeout:.1f}s (TCP connect)",
+        "Huom: Tavallinen TCP-yhteys ei varmista stealth-tilaa (RST vs. drop); ulkoinen IP testaa vain reitittimen/palomuurin reunan.",
+        "",
+    ]
+    for r in results:
+        lines.append(f"  â€¢ Portti {r['port']:<5} -> {r['status']}")
+
+    report = {
+        "type": "tcp_port_scan",
+        "host": target,
+        "ip": ip_addr,
+        "timeout": timeout,
+        "open_ports": open_ports,
+        "closed_ports": closed_ports,
+        "filtered_ports": filtered_ports,
+        "results": results,
+    }
+    return "\n".join(lines), summary, report
+
+
 def _format_x509_name(name_tuples: tuple) -> str:
     parts = {}
     for rdn in name_tuples:
@@ -185,7 +273,7 @@ def check_security_headers(host: str, port: int = 443) -> tuple[str, dict[str, b
         lines = [f"HTTP-tila: {resp.status_code}"]
         for label, present in checks.items():
             state = "OK" if present else "PUUTTUU"
-            lines.append(f"  • {label}: {state}")
+            lines.append(f"  â€¢ {label}: {state}")
         return "\n".join(lines), checks
     finally:
         resp.close()
@@ -194,12 +282,12 @@ def check_security_headers(host: str, port: int = 443) -> tuple[str, dict[str, b
 def check_tls_certificate(raw_target: str, port: int = 443) -> tuple[str, str, dict]:
     host = normalize_hostname(raw_target)
     if not host:
-        raise ValueError("Syötä kelvollinen domain tai URL (esim. example.com).")
+        raise ValueError("SyÃ¶tÃ¤ kelvollinen domain tai URL (esim. example.com).")
 
     try:
         ip_addr = socket.gethostbyname(host)
     except socket.gaierror as exc:
-        raise RuntimeError(f"DNS-haku epäonnistui kohteelle '{host}': {exc}") from exc
+        raise RuntimeError(f"DNS-haku epÃ¤onnistui kohteelle '{host}': {exc}") from exc
 
     context = ssl.create_default_context(cafile=certifi.where())
     try:
@@ -217,14 +305,14 @@ def check_tls_certificate(raw_target: str, port: int = 443) -> tuple[str, str, d
             "error": str(exc.verify_message or exc),
         }
         msg = (
-            f"VAROITUS: TLS-varmenne ei läpäissyt tarkistusta!\n"
+            f"VAROITUS: TLS-varmenne ei lÃ¤pÃ¤issyt tarkistusta!\n"
             f"Kohde: {host} ({ip_addr}:{port})\n"
             f"Syy: {exc.verify_message or exc}\n\n"
-            "Varmenne voi olla vanhentunut, itseallekirjoitettu tai väärälle domainille."
+            "Varmenne voi olla vanhentunut, itseallekirjoitettu tai vÃ¤Ã¤rÃ¤lle domainille."
         )
         return msg, "VIRHE (cert)", report
     except (OSError, ssl.SSLError) as exc:
-        raise RuntimeError(f"Yhteys kohteeseen {host}:{port} epäonnistui: {exc}") from exc
+        raise RuntimeError(f"Yhteys kohteeseen {host}:{port} epÃ¤onnistui: {exc}") from exc
 
     not_before_str = cert.get("notBefore", "")
     not_after_str = cert.get("notAfter", "")
@@ -246,10 +334,10 @@ def check_tls_certificate(raw_target: str, port: int = 443) -> tuple[str, str, d
         status_line = f"VANHENTUNUT ({abs(days_left)} pv sitten)"
         summary = "vanhentunut"
     elif days_left <= 14:
-        status_line = f"KOHTA VANHENEE ({days_left} pv jäljellä)"
+        status_line = f"KOHTA VANHENEE ({days_left} pv jÃ¤ljellÃ¤)"
         summary = f"OK ({days_left} pv!)"
     else:
-        status_line = f"OK ({days_left} pv jäljellä)"
+        status_line = f"OK ({days_left} pv jÃ¤ljellÃ¤)"
         summary = f"OK ({days_left} pv)"
 
     san_preview = ", ".join(san_names[:12]) if san_names else "-"
@@ -261,12 +349,12 @@ def check_tls_certificate(raw_target: str, port: int = 443) -> tuple[str, str, d
         f"Kohde: {host} ({ip_addr}:{port})\n"
         f"TLS-versio: {tls_version}\n"
         f"Varmenne (Subject): {subject}\n"
-        f"Myöntäjä (Issuer): {issuer}\n"
-        f"Voimassa: {not_before.strftime('%Y-%m-%d')} – {not_after.strftime('%Y-%m-%d')} UTC\n"
+        f"MyÃ¶ntÃ¤jÃ¤ (Issuer): {issuer}\n"
+        f"Voimassa: {not_before.strftime('%Y-%m-%d')} â€“ {not_after.strftime('%Y-%m-%d')} UTC\n"
         f"SAN-nimet ({len(san_names)}): {san_preview}\n\n"
         f"Turvaotsikot:\n{headers_text}\n\n"
         "Huom: Kelvollinen HTTPS-varmenne todentaa salatun yhteyden, mutta ei\n"
-        "takaa etteikö sivusto voisi olla huijaus- tai phishing-sivu."
+        "takaa etteikÃ¶ sivusto voisi olla huijaus- tai phishing-sivu."
     )
     report = {
         "type": "tls",
@@ -329,7 +417,7 @@ class HakolaNetCheckApp(ctk.CTk):
 
         ctk.CTkLabel(
             header,
-            text=f"{APP_VERSION}  •  Salasanavuoto, TLS + SAN/otsikot & SHA-256  •  Ilmainen",
+            text=f"{APP_VERSION}  â€¢  Portit, salasanavuoto, TLS + SAN/otsikot & SHA-256  â€¢  Ilmainen",
             font=ctk.CTkFont(size=12),
             text_color="#8e96a4",
         ).pack(anchor="w", padx=16, pady=(0, 12))
@@ -342,20 +430,82 @@ class HakolaNetCheckApp(ctk.CTk):
         )
         self.tabs.pack(fill="both", expand=True, padx=16, pady=(0, 10))
 
+        self.tab_ports = self.tabs.add("Portit")
         self.tab_pw = self.tabs.add("Salasanatarkistus")
         self.tab_tls = self.tabs.add("TLS-tarkistus")
         self.tab_sha = self.tabs.add("SHA-256")
-        self.tab_email = self.tabs.add("Sähköposti (selain)")
+        self.tab_email = self.tabs.add("SÃ¤hkÃ¶posti (selain)")
         self.tab_hist = self.tabs.add("Historia")
 
-        # --- Salasanavälilehti ---
+        # --- Portit (ensimmÃ¤inen vÃ¤lilehti) ---
+        ctk.CTkLabel(
+            self.tab_ports,
+            text=(
+                "Tarkista TCP-porttien tila (OPEN / CLOSED / FILTERED / STEALTH?).\n"
+                "Tee tarkistus vain omiin laitteisiin, verkkoihin tai palvelimiin luvalla."
+            ),
+            justify="left",
+            text_color="#aeb6c4",
+        ).pack(anchor="w", padx=12, pady=(12, 8))
+
+        self.ports_host_entry = ctk.CTkEntry(
+            self.tab_ports,
+            placeholder_text="Kohde (esim. 127.0.0.1 tai example.com)",
+            height=36,
+        )
+        self.ports_host_entry.insert(0, "127.0.0.1")
+        self.ports_host_entry.pack(fill="x", padx=12, pady=4)
+
+        ports_row = ctk.CTkFrame(self.tab_ports, fg_color="transparent")
+        ports_row.pack(fill="x", padx=12, pady=4)
+
+        self.ports_list_entry = ctk.CTkEntry(
+            ports_row,
+            placeholder_text="Portit (esim. 80,443,8080 tai 1-1024)",
+            height=36,
+        )
+        self.ports_list_entry.insert(0, ",".join(str(p) for p in COMMON_PORTS))
+        self.ports_list_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.ports_timeout_entry = ctk.CTkEntry(
+            ports_row,
+            width=95,
+            placeholder_text="Aika (s)",
+            height=36,
+        )
+        self.ports_timeout_entry.insert(0, "1.0")
+        self.ports_timeout_entry.pack(side="left")
+
+        ports_actions = ctk.CTkFrame(self.tab_ports, fg_color="transparent")
+        ports_actions.pack(fill="x", padx=12, pady=4)
+
+        self.ports_btn = ctk.CTkButton(
+            ports_actions, text="Skannaa portit", height=36, command=self._start_ports_check
+        )
+        self.ports_btn.pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            ports_actions,
+            text="Yleiset portit",
+            width=120,
+            height=36,
+            fg_color="#2a313d",
+            hover_color="#384252",
+            command=self._set_common_ports,
+        ).pack(side="left")
+
+        self.ports_result = ctk.CTkTextbox(self.tab_ports, height=180, fg_color="#111317")
+        self.ports_result.pack(fill="both", expand=True, padx=12, pady=(10, 6))
+        self._add_export_bar(self.tab_ports, "ports", self.ports_result)
+
+        # --- SalasanavÃ¤lilehti ---
         ctk.CTkLabel(
             self.tab_pw,
             text=(
-                "Tarkista, esiintyykö salasana HIBP Pwned Passwords -vuotoaineistossa.\n"
-                "Aineisto kokoaa yhteen sekä tavallisten www-palvelujen tietomurrot että\n"
-                "darkweb-/stealer- ja kombo-listojen vuodot (ei erittele yksittäistä lähdettä).\n\n"
-                "Salasana ei poistu koneeltasi — verkkoon lähetetään vain SHA-1:n 5 ekaa merkkiä."
+                "Tarkista, esiintyykÃ¶ salasana HIBP Pwned Passwords -vuotoaineistossa.\n"
+                "Aineisto kokoaa yhteen sekÃ¤ tavallisten www-palvelujen tietomurrot ettÃ¤\n"
+                "darkweb-/stealer- ja kombo-listojen vuodot (ei erittele yksittÃ¤istÃ¤ lÃ¤hdettÃ¤).\n\n"
+                "Salasana ei poistu koneeltasi â€” verkkoon lÃ¤hetetÃ¤Ã¤n vain SHA-1:n 5 ekaa merkkiÃ¤."
             ),
             justify="left",
             text_color="#aeb6c4",
@@ -363,8 +513,8 @@ class HakolaNetCheckApp(ctk.CTk):
 
         self.pw_entry = ctk.CTkEntry(
             self.tab_pw,
-            placeholder_text="Syötä tarkistettava salasana...",
-            show="•",
+            placeholder_text="SyÃ¶tÃ¤ tarkistettava salasana...",
+            show="â€¢",
             height=38,
         )
         self.pw_entry.pack(fill="x", padx=12, pady=6)
@@ -373,7 +523,7 @@ class HakolaNetCheckApp(ctk.CTk):
         self.pw_show_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             self.tab_pw,
-            text="Näytä salasana",
+            text="NÃ¤ytÃ¤ salasana",
             variable=self.pw_show_var,
             command=self._toggle_pw,
         ).pack(anchor="w", padx=12, pady=(0, 10))
@@ -392,7 +542,7 @@ class HakolaNetCheckApp(ctk.CTk):
             self.tab_tls,
             text=(
                 "Tarkista DNS, HTTPS/TLS-varmenne, SAN-nimet, voimassaolo ja perusotsikot.\n"
-                "Huom: Kelvollinen varmenne ei takaa, että sivusto olisi luotettava tai huijausvapaa."
+                "Huom: Kelvollinen varmenne ei takaa, ettÃ¤ sivusto olisi luotettava tai huijausvapaa."
             ),
             justify="left",
             text_color="#aeb6c4",
@@ -400,7 +550,7 @@ class HakolaNetCheckApp(ctk.CTk):
 
         self.tls_entry = ctk.CTkEntry(
             self.tab_tls,
-            placeholder_text="Syötä domain tai URL (esim. example.com tai https://yle.fi)",
+            placeholder_text="SyÃ¶tÃ¤ domain tai URL (esim. example.com tai https://yle.fi)",
             height=38,
         )
         self.tls_entry.pack(fill="x", padx=12, pady=6)
@@ -420,7 +570,7 @@ class HakolaNetCheckApp(ctk.CTk):
             self.tab_sha,
             text=(
                 "Laske ladatun tiedoston (.exe, .zip, .iso ym.) SHA-256-tiiviste paikallisesti\n"
-                "ja vertaa sitä halutessasi julkaisijan ilmoittamaan summaan."
+                "ja vertaa sitÃ¤ halutessasi julkaisijan ilmoittamaan summaan."
             ),
             justify="left",
             text_color="#aeb6c4",
@@ -454,12 +604,12 @@ class HakolaNetCheckApp(ctk.CTk):
         self.sha_result.pack(fill="both", expand=True, padx=12, pady=(12, 6))
         self._add_export_bar(self.tab_sha, "sha", self.sha_result)
 
-        # --- Sähköposti selaimessa ---
+        # --- SÃ¤hkÃ¶posti selaimessa ---
         ctk.CTkLabel(
             self.tab_email,
             text=(
-                "Sähköpostin suora API-haku on maksullinen, joten se on jätetty pois.\n"
-                "Voit kuitenkin tarkistaa oman sähköpostisi ilmaiseksi Have I Been Pwnedin sivulla."
+                "SÃ¤hkÃ¶postin suora API-haku on maksullinen, joten se on jÃ¤tetty pois.\n"
+                "Voit kuitenkin tarkistaa oman sÃ¤hkÃ¶postisi ilmaiseksi Have I Been Pwnedin sivulla."
             ),
             justify="left",
             text_color="#aeb6c4",
@@ -476,9 +626,9 @@ class HakolaNetCheckApp(ctk.CTk):
         ctk.CTkLabel(
             self.tab_hist,
             text=(
-                "Paikallinen muistio tehdyistä tarkistuksista (vain tällä koneella, ei pilvessä).\n"
-                "Kertoo milloin haku tehtiin ja tuloksen — ei tallenna salasanaa eikä kerro,\n"
-                "millä sivustolla salasanavuoto on tapahtunut."
+                "Paikallinen muistio tehdyistÃ¤ tarkistuksista (vain tÃ¤llÃ¤ koneella, ei pilvessÃ¤).\n"
+                "Kertoo milloin haku tehtiin ja tuloksen â€” ei tallenna salasanaa eikÃ¤ kerro,\n"
+                "millÃ¤ sivustolla salasanavuoto on tapahtunut."
             ),
             justify="left",
             text_color="#aeb6c4",
@@ -492,7 +642,7 @@ class HakolaNetCheckApp(ctk.CTk):
 
         ctk.CTkButton(
             btn_row,
-            text="Tyhjennä historia",
+            text="TyhjennÃ¤ historia",
             width=140,
             fg_color="#3b2626",
             hover_color="#5c3333",
@@ -500,13 +650,13 @@ class HakolaNetCheckApp(ctk.CTk):
         ).pack(side="left")
 
         ctk.CTkButton(
-            btn_row, text="Päivitä historia", width=140, command=self._refresh_history
+            btn_row, text="PÃ¤ivitÃ¤ historia", width=140, command=self._refresh_history
         ).pack(side="right")
 
         # --- Status ---
         self.status_lbl = ctk.CTkLabel(
             self,
-            text=f"Valmis  •  DB: {DB_PATH}",
+            text=f"Valmis  â€¢  DB: {DB_PATH}",
             font=ctk.CTkFont(size=11),
             text_color="#6f7785",
         )
@@ -549,7 +699,7 @@ class HakolaNetCheckApp(ctk.CTk):
             return
         self.clipboard_clear()
         self.clipboard_append(content)
-        self.status_lbl.configure(text="Kopioitu leikepöydälle.")
+        self.status_lbl.configure(text="Kopioitu leikepÃ¶ydÃ¤lle.")
 
     def _save_txt(self, key: str, textbox: ctk.CTkTextbox) -> None:
         content = textbox.get("1.0", "end").strip()
@@ -587,7 +737,7 @@ class HakolaNetCheckApp(ctk.CTk):
         self.status_lbl.configure(text=f"Tallennettu: {path}")
 
     def _toggle_pw(self) -> None:
-        self.pw_entry.configure(show="" if self.pw_show_var.get() else "•")
+        self.pw_entry.configure(show="" if self.pw_show_var.get() else "â€¢")
 
     def _set_text(self, box: ctk.CTkTextbox, text: str) -> None:
         box.configure(state="normal")
@@ -595,11 +745,52 @@ class HakolaNetCheckApp(ctk.CTk):
         box.insert("1.0", text)
         box.configure(state="disabled")
 
+    # --- Portit ---
+    def _set_common_ports(self) -> None:
+        self.ports_list_entry.delete(0, "end")
+        self.ports_list_entry.insert(0, ",".join(str(p) for p in COMMON_PORTS))
+
+    def _start_ports_check(self) -> None:
+        host = self.ports_host_entry.get().strip()
+        ports_raw = self.ports_list_entry.get().strip()
+        timeout_raw = self.ports_timeout_entry.get().strip() or "1.0"
+        try:
+            ports = parse_ports(ports_raw)
+            timeout = float(timeout_raw)
+            if timeout <= 0 or timeout > 10:
+                raise ValueError("Aikakatkaisun tulee olla 0,1â€“10 s.")
+        except ValueError as exc:
+            self._set_text(self.ports_result, f"SyÃ¶tevirhe: {exc}")
+            return
+
+        self.ports_btn.configure(state="disabled")
+        self.status_lbl.configure(text=f"Skannataan {len(ports)} porttia: {host}...")
+        threading.Thread(
+            target=self._run_ports_check, args=(host, ports, timeout), daemon=True
+        ).start()
+
+    def _run_ports_check(self, host: str, ports: list[int], timeout: float) -> None:
+        target = normalize_hostname(host) or host
+        try:
+            msg, summary, report = scan_ports_tcp(host, ports, timeout)
+            add_history("Portit", target[:24], summary)
+        except Exception as exc:
+            msg = f"Virhe porttiskannauksessa: {exc}"
+            report = {"type": "tcp_port_scan", "host": target, "status": "error", "error": str(exc)}
+        self.after(0, self._finish_ports_check, msg, report)
+
+    def _finish_ports_check(self, msg: str, report: dict) -> None:
+        self._last_reports["ports"] = report
+        self._set_text(self.ports_result, msg)
+        self.ports_btn.configure(state="normal")
+        self.status_lbl.configure(text=f"Valmis  â€¢  DB: {DB_PATH}")
+        self._refresh_history()
+
     # --- Salasanatarkistus ---
     def _start_pw_check(self) -> None:
         pw = self.pw_entry.get()
         if not pw:
-            self._set_text(self.pw_result, "Syötä ensin salasana.")
+            self._set_text(self.pw_result, "SyÃ¶tÃ¤ ensin salasana.")
             return
         self.pw_btn.configure(state="disabled")
         self.status_lbl.configure(text="Tarkistetaan salasanaa...")
@@ -610,21 +801,21 @@ class HakolaNetCheckApp(ctk.CTk):
             count = check_password_pwned(pw)
             if count > 0:
                 msg = (
-                    f"VAROITUS: Salasana löytyi vuotomateriaalista {count:,} kertaa.\n"
-                    "Tämä on yhteismäärä tunnetuista www-palvelujen tietomurroista ja\n"
-                    "darkweb-/stealer-vuodoista (rajapinta ei erittele lähteitä).\n\n"
-                    "Tarkistuslista (vaihda heti, jos käytössä):\n"
-                    "  • Sähköposti (tärkein avain muihin tileihin)\n"
-                    "  • Pankki / maksupalvelut ja verkkokaupat\n"
-                    "  • Päätilin 2FA (varmista ja päivitä kaksivaiheinen tunnistautuminen)\n"
-                    "  • Muut tilit, joissa sama tai samankaltainen salasana on käytössä"
+                    f"VAROITUS: Salasana lÃ¶ytyi vuotomateriaalista {count:,} kertaa.\n"
+                    "TÃ¤mÃ¤ on yhteismÃ¤Ã¤rÃ¤ tunnetuista www-palvelujen tietomurroista ja\n"
+                    "darkweb-/stealer-vuodoista (rajapinta ei erittele lÃ¤hteitÃ¤).\n\n"
+                    "Tarkistuslista (vaihda heti, jos kÃ¤ytÃ¶ssÃ¤):\n"
+                    "  â€¢ SÃ¤hkÃ¶posti (tÃ¤rkein avain muihin tileihin)\n"
+                    "  â€¢ Pankki / maksupalvelut ja verkkokaupat\n"
+                    "  â€¢ PÃ¤Ã¤tilin 2FA (varmista ja pÃ¤ivitÃ¤ kaksivaiheinen tunnistautuminen)\n"
+                    "  â€¢ Muut tilit, joissa sama tai samankaltainen salasana on kÃ¤ytÃ¶ssÃ¤"
                 )
                 summary = f"{count} osumaa"
                 status = "pwned"
             else:
                 msg = (
-                    "OK: Salasanaa ei löytynyt HIBP Pwned Passwords -aineistosta\n"
-                    "(kattavuus: indeksoidut www-tietomurrot sekä darkweb-/stealer-vuodot)."
+                    "OK: Salasanaa ei lÃ¶ytynyt HIBP Pwned Passwords -aineistosta\n"
+                    "(kattavuus: indeksoidut www-tietomurrot sekÃ¤ darkweb-/stealer-vuodot)."
                 )
                 summary = "0 osumaa"
                 status = "clean"
@@ -639,14 +830,14 @@ class HakolaNetCheckApp(ctk.CTk):
         self._last_reports["pw"] = report
         self._set_text(self.pw_result, msg)
         self.pw_btn.configure(state="normal")
-        self.status_lbl.configure(text=f"Valmis  •  DB: {DB_PATH}")
+        self.status_lbl.configure(text=f"Valmis  â€¢  DB: {DB_PATH}")
         self._refresh_history()
 
     # --- TLS-tarkistus ---
     def _start_tls_check(self) -> None:
         target = self.tls_entry.get().strip()
         if not target:
-            self._set_text(self.tls_result, "Syötä ensin domain tai URL.")
+            self._set_text(self.tls_result, "SyÃ¶tÃ¤ ensin domain tai URL.")
             return
         self.tls_btn.configure(state="disabled")
         self.status_lbl.configure(text=f"Tarkistetaan TLS: {target}...")
@@ -666,7 +857,7 @@ class HakolaNetCheckApp(ctk.CTk):
         self._last_reports["tls"] = report
         self._set_text(self.tls_result, msg)
         self.tls_btn.configure(state="normal")
-        self.status_lbl.configure(text=f"Valmis  •  DB: {DB_PATH}")
+        self.status_lbl.configure(text=f"Valmis  â€¢  DB: {DB_PATH}")
         self._refresh_history()
 
     # --- SHA-256 ---
@@ -695,11 +886,11 @@ class HakolaNetCheckApp(ctk.CTk):
             if expected:
                 match = digest == expected
                 if match:
-                    status_line = "OK: SHA-256 täsmää julkaisijan summan kanssa."
-                    summary = "OK (täsmää)"
+                    status_line = "OK: SHA-256 tÃ¤smÃ¤Ã¤ julkaisijan summan kanssa."
+                    summary = "OK (tÃ¤smÃ¤Ã¤)"
                 else:
-                    status_line = "VAROITUS: SHA-256 EI täsmää odotetun summan kanssa!"
-                    summary = "VIRHE (ei täsmää)"
+                    status_line = "VAROITUS: SHA-256 EI tÃ¤smÃ¤Ã¤ odotetun summan kanssa!"
+                    summary = "VIRHE (ei tÃ¤smÃ¤Ã¤)"
                 msg = (
                     f"{status_line}\n"
                     f"Tiedosto: {file_path.name} ({size_bytes:,} tavua)\n"
@@ -738,14 +929,14 @@ class HakolaNetCheckApp(ctk.CTk):
         self._last_reports["sha"] = report
         self._set_text(self.sha_result, msg)
         self.sha_btn.configure(state="normal")
-        self.status_lbl.configure(text=f"Valmis  •  DB: {DB_PATH}")
+        self.status_lbl.configure(text=f"Valmis  â€¢  DB: {DB_PATH}")
         self._refresh_history()
 
     # --- Historia ---
     def _refresh_history(self) -> None:
         rows = fetch_history(20)
         if not rows:
-            self._set_text(self.hist_box, "Ei vielä tarkistuksia.")
+            self._set_text(self.hist_box, "Ei vielÃ¤ tarkistuksia.")
             return
         header = "Aika              | Tyyppi     | Kohde                    | Tulos"
         sep = "-" * len(header)
